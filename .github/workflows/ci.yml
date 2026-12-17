@@ -8,24 +8,133 @@ permissions:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    env:
+      CXX: ${{ matrix.compiler }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev libmariadb-dev
+          sudo apt-get install -y libcurl4-openssl-dev libmariadb-dev zlib1g-dev
       - name: Configure and build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DSEARCHBOT_WARNINGS_AS_ERRORS=ON -DSEARCHBOT_REQUIRE_CURL=ON -DSEARCHBOT_REQUIRE_MYSQL=ON -DSEARCHBOT_REQUIRE_ZLIB=ON
           cmake --build build -j
       - name: Unit tests
         run: ./build/searchbot_tests
       - name: Fixture-site integration test (local only)
         run: python3 tests/fixture_test.py ./build/search-bot
-      - name: Sanitizer build and unit tests
+      - name: Sanitizer build and tests
         run: |
           cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
           cmake --build build-asan -j
           ./build-asan/searchbot_tests
           python3 tests/fixture_test.py ./build-asan/search-bot
+      - name: ThreadSanitizer build and tests
+        if: matrix.compiler == 'clang++'
+        run: |
+          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-sanitize-recover=all" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+          cmake --build build-tsan -j
+          ./build-tsan/searchbot_tests
+          python3 tests/fixture_test.py ./build-tsan/search-bot
+  static-analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev libmariadb-dev zlib1g-dev \
+            cppcheck clang-tidy
+      - name: cppcheck
+        run: |
+          cppcheck --enable=warning,performance,portability \
+            --suppress=missingIncludeSystem --error-exitcode=1 \
+            -DSEARCHBOT_HAVE_CURL -DSEARCHBOT_HAVE_MARIADB -DSEARCHBOT_HAVE_ZLIB \
+            -I include -I /usr/include/mariadb -I /usr/include/mysql \
+            src tests/unit_tests.cpp
+      - name: clang-tidy
+        run: |
+          cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          # Curated: easily-swappable-parameters and string-concatenation
+          # are noise for this codebase's internal helpers/log lines;
+          # no-int-to-ptr fires on iconv's (iconv_t)-1 sentinel;
+          # not-null-terminated-result on the zero-initialised SHA tail.
+          clang-tidy --version
+          set +e
+          clang-tidy -p build src/*.cpp \
+            --checks='bugprone-*,-bugprone-easily-swappable-parameters,-bugprone-not-null-terminated-result,performance-*,-performance-inefficient-string-concatenation,-performance-no-int-to-ptr,portability-*' \
+            --warnings-as-errors='*' > clang-tidy.log 2>&1
+          rc=$?
+          grep -E 'warning:|error:' clang-tidy.log | head -50 | \
+            while IFS= read -r line; do echo "::error::$line"; done
+          exit $rc
+  database:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: MariaDB 10.11
+            image: mariadb:10.11
+          - name: MySQL 8
+            image: mysql:8
+    services:
+      db:
+        image: ${{ matrix.image }}
+        env:
+          # Throwaway CI service only: empty root password, no credentials
+          # in the repository. The service is reachable only from the job.
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+          MYSQL_ALLOW_EMPTY_PASSWORD: "1"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot || mariadb-admin ping -h 127.0.0.1 -uroot"
+          --health-interval=5s --health-timeout=3s --health-retries=20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev libmariadb-dev zlib1g-dev \
+            default-mysql-client
+      - name: Build (ASan/UBSan, so the MySQL store is exercised under ASan)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
+            -DSEARCHBOT_REQUIRE_CURL=ON -DSEARCHBOT_REQUIRE_MYSQL=ON \
+            -DSEARCHBOT_REQUIRE_ZLIB=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
+          cmake --build build -j
+      - name: Apply schema and create user
+        run: |
+          mysql -h 127.0.0.1 -u root < sql/schema.sql
+          mysql -h 127.0.0.1 -u root -e \
+            "CREATE USER 'searchbot'@'%';
+             GRANT SELECT,INSERT,UPDATE,DELETE ON searchbot.* TO 'searchbot'@'%';"
+      - name: Database store test (${{ matrix.name }})
+        env:
+          SEARCHBOT_TEST_DB_HOST: 127.0.0.1
+          SEARCHBOT_TEST_DB_PORT: "3306"
+          SEARCHBOT_TEST_DB_USER: searchbot
+          SEARCHBOT_TEST_DB_PASSWORD: ""
+          SEARCHBOT_TEST_DB_NAME: searchbot
+        run: |
+          python3 tests/mysql_test.py ./build/search-bot
+          # Migration must be idempotent/resumable: run it twice on the
+          # already-v2 database; both runs must succeed and keep data.
+          mysql -h 127.0.0.1 -u root searchbot < sql/migrate-v1-v2.sql
+          mysql -h 127.0.0.1 -u root searchbot < sql/migrate-v1-v2.sql
+          mysql -h 127.0.0.1 -u root -N -e \
+            "SELECT COUNT(*) FROM searchbot.pages" | grep -qv '^0$' 
