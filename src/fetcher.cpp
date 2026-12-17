@@ -33,7 +33,7 @@ static std::string trim(const std::string& s) {
 long parseRetryAfter(const std::string& value) {
   std::string v = trim(value);
   long n = 0;
-  if (parseLongStrict(v, 0, 86400 * 7, n)) return n;
+  if (parseLongStrict(v, 0, 86400L * 7, n)) return n;
 #ifdef SEARCHBOT_HAVE_CURL
   time_t when = curl_getdate(v.c_str(), nullptr);
   if (when != -1) {

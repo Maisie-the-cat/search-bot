@@ -467,8 +467,10 @@ std::string sha256Hex(const std::string& data) {
   auto block = [&](const unsigned char* msg) {
     uint32_t w[64];
     for (int i = 0; i < 16; ++i)
-      w[i] = (uint32_t(msg[i * 4]) << 24) | (uint32_t(msg[i * 4 + 1]) << 16) |
-             (uint32_t(msg[i * 4 + 2]) << 8) | uint32_t(msg[i * 4 + 3]);
+      w[i] = (uint32_t(msg[std::size_t(i) * 4]) << 24) |
+             (uint32_t(msg[std::size_t(i) * 4 + 1]) << 16) |
+             (uint32_t(msg[std::size_t(i) * 4 + 2]) << 8) |
+             uint32_t(msg[std::size_t(i) * 4 + 3]);
     for (int i = 16; i < 64; ++i) {
       uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
       uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
@@ -495,7 +497,8 @@ std::string sha256Hex(const std::string& data) {
   tail[rem] = 0x80;
   std::size_t tailLen = rem < 56 ? 64 : 128;
   std::uint64_t bits = std::uint64_t(data.size()) * 8;
-  for (int i = 0; i < 8; ++i) tail[tailLen - 1 - i] = static_cast<unsigned char>(bits >> (i * 8));
+  for (int i = 0; i < 8; ++i) tail[tailLen - 1 - std::size_t(i)] =
+        static_cast<unsigned char>(bits >> (i * 8));
   block(tail);
   if (tailLen == 128) block(tail + 64);
   const char* hex = "0123456789abcdef";

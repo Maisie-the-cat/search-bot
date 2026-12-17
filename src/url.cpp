@@ -11,7 +11,8 @@ static std::string lower(std::string s) {
   return s;
 }
 static bool isUnreserved(unsigned char c) {
-  return std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~';
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
 }
 static int hexVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -64,17 +65,17 @@ std::string normalisePath(const std::string& path) {
     out = (slash == std::string::npos) ? "" : out.substr(0, slash);
   };
   while (i < p.size()) {
-    if (p.compare(i, 3, "../") == 0) i += 3;
-    else if (p.compare(i, 2, "./") == 0) i += 2;
+    if (p.compare(i, 3, "../") == 0 || p.compare(i, 2, "./") == 0)
+      i += p[i] == '.' && p[i + 1] == '.' ? 3 : 2;
     else if (p.compare(i, 3, "/./") == 0) i += 2;
-    else if (p.compare(i, p.size() - i, "/.") == 0 && p.size() - i == 2) { out += "/"; break; }
+    else if (p.size() - i == 2 && p.compare(i, 2, "/.") == 0) { out += "/"; break; }
     else if (p.compare(i, 4, "/../") == 0) { i += 3; popLastSegment(); }
     else if (p.size() - i == 3 && p.compare(i, 3, "/..") == 0) {
       popLastSegment();
       out += "/";
       break;
-    } else if (p.compare(i, p.size() - i, ".") == 0 && p.size() - i == 1) break;
-    else if (p.size() - i == 2 && p.compare(i, 2, "..") == 0) break;
+    } else if ((p.size() - i == 1 && p[i] == '.') ||
+               (p.size() - i == 2 && p.compare(i, 2, "..") == 0)) break;
     else {
       // Move the first path segment (including its leading '/') to output.
       std::size_t start = i;
@@ -145,7 +146,7 @@ std::optional<Url> parseUrl(const std::string& input) {
   if (u.scheme != "http" && u.scheme != "https") return std::nullopt;
   std::string rest = input.substr(p + 3);
   auto hash = rest.find('#');
-  if (hash != std::string::npos) rest = rest.substr(0, hash);
+  if (hash != std::string::npos) rest.resize(hash);
   // Authority ends at the first '/', '?' (query with no path) .
   std::size_t authEnd = rest.find_first_of("/?");
   std::string authority = authEnd == std::string::npos ? rest : rest.substr(0, authEnd);
@@ -170,7 +171,7 @@ std::optional<Url> parseUrl(const std::string& input) {
     if (colon != std::string::npos) {
       if (authority.find(':') != colon) return std::nullopt;  // bare IPv6
       if (!parsePort(authority.substr(colon + 1), u.port)) return std::nullopt;
-      authority = authority.substr(0, colon);
+      authority.resize(colon);
     }
     host = lower(authority);
     if (!host.empty() && host.back() == '.') host.pop_back();  // trailing dot
@@ -250,7 +251,7 @@ std::string normaliseDomain(const std::string& input) {
   auto scheme = s.find("://");
   if (scheme != std::string::npos) s = s.substr(scheme + 3);
   auto slash = s.find_first_of("/?#");
-  if (slash != std::string::npos) s = s.substr(0, slash);
+  if (slash != std::string::npos) s.resize(slash);
   if (s.find('@') != std::string::npos) return "";
   if (!s.empty() && s[0] == '[') {  // IPv6 literal, brackets optional in config
     auto close = s.find(']');
@@ -262,7 +263,7 @@ std::string normaliseDomain(const std::string& input) {
   if (colon != std::string::npos) {
     int port = 0;
     if (!parsePort(s.substr(colon + 1), port)) return "";
-    s = s.substr(0, colon);
+    s.resize(colon);
   }
   if (!s.empty() && s.back() == '.') s.pop_back();
   return validHostname(s) ? s : "";

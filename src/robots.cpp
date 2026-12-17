@@ -60,7 +60,7 @@ Robots Robots::parse(const std::string& textIn) {
     std::string line = text.substr(i, j - i);
     i = j + 1;
     auto hash = line.find('#');
-    if (hash != std::string::npos) line = line.substr(0, hash);
+    if (hash != std::string::npos) line.resize(hash);
     line = trim(line);
     if (!line.empty()) {
       auto colon = line.find(':');
@@ -90,7 +90,7 @@ Robots Robots::parse(const std::string& textIn) {
             std::size_t used = 0;
             double d = std::stod(value, &used);
             if (used == value.size() && d >= 0 && d <= 3600) cur->crawlDelaySeconds = d;
-          } catch (...) {}
+          } catch (...) { cur->crawlDelaySeconds.reset(); }
           (void)v;
         }
       }

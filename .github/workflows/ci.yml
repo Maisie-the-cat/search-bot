@@ -55,8 +55,12 @@ jobs:
       - name: clang-tidy
         run: |
           cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          # Curated: easily-swappable-parameters and string-concatenation
+          # are noise for this codebase's internal helpers/log lines;
+          # no-int-to-ptr fires on iconv's (iconv_t)-1 sentinel;
+          # not-null-terminated-result on the zero-initialised SHA tail.
           clang-tidy -p build src/*.cpp \
-            --checks='bugprone-*,performance-*,portability-*' \
+            --checks='bugprone-*,-bugprone-easily-swappable-parameters,-bugprone-not-null-terminated-result,performance-*,-performance-inefficient-string-concatenation,-performance-no-int-to-ptr,portability-*' \
             --warnings-as-errors='*'
   database:
     runs-on: ubuntu-latest
@@ -73,12 +77,14 @@ jobs:
       db:
         image: ${{ matrix.image }}
         env:
-          MARIADB_ROOT_PASSWORD: rootpw
-          MYSQL_ROOT_PASSWORD: rootpw
+          # Throwaway CI service only: empty root password, no credentials
+          # in the repository. The service is reachable only from the job.
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+          MYSQL_ALLOW_EMPTY_PASSWORD: "1"
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -prootpw || mariadb-admin ping -h 127.0.0.1 -uroot -prootpw"
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot || mariadb-admin ping -h 127.0.0.1 -uroot"
           --health-interval=5s --health-timeout=3s --health-retries=20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -93,15 +99,15 @@ jobs:
           cmake --build build -j
       - name: Apply schema and create user
         run: |
-          mysql -h 127.0.0.1 -u root -prootpw < sql/schema.sql
-          mysql -h 127.0.0.1 -u root -prootpw -e \
-            "CREATE USER 'searchbot'@'%' IDENTIFIED BY 'testpw';
+          mysql -h 127.0.0.1 -u root < sql/schema.sql
+          mysql -h 127.0.0.1 -u root -e \
+            "CREATE USER 'searchbot'@'%';
              GRANT SELECT,INSERT,UPDATE,DELETE ON searchbot.* TO 'searchbot'@'%';"
       - name: Database store test (${{ matrix.name }})
         env:
           SEARCHBOT_TEST_DB_HOST: 127.0.0.1
           SEARCHBOT_TEST_DB_PORT: "3306"
           SEARCHBOT_TEST_DB_USER: searchbot
-          SEARCHBOT_TEST_DB_PASSWORD: testpw
+          SEARCHBOT_TEST_DB_PASSWORD: ""
           SEARCHBOT_TEST_DB_NAME: searchbot
         run: python3 tests/mysql_test.py ./build/search-bot

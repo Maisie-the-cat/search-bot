@@ -581,6 +581,7 @@ CrawlStats Crawler::run() {
   }
   int workers = std::max(1, std::min(config.maxConcurrency, 64));
   std::vector<std::thread> threads;
+  threads.reserve(std::size_t(workers));
   for (int i = 0; i < workers; ++i) threads.emplace_back([&] { shared.worker(); });
   for (auto& t : threads) t.join();
   return shared.stats;
