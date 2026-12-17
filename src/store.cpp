@@ -53,7 +53,7 @@ static std::string jsonLdJson(const std::vector<std::string>& blocks) {
   for (const auto& b : blocks) {
     if (!first) out += ",";
     first = false;
-    std::string t = b;
+    const std::string& t = b;
     auto a = t.find_first_not_of(" \t\r\n");
     if (a != std::string::npos && (t[a] == '{' || t[a] == '[')) out += t;
     else out += "\"" + jsonEscape(b) + "\"";
