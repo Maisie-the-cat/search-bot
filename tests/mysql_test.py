@@ -3,16 +3,27 @@
 
 CI provides a MariaDB and a MySQL 8 service; locally, point it at a
 throwaway server. The schema must already be applied to the test database.
-Crawls a local fixture site only.
+Crawls a local fixture site only. The home page carries >100 links so
+the batched link insert crosses a batch boundary; run the binary under
+ASan/UBSan (as CI does) to catch bind-storage lifetime bugs there.
 """
 import http.server, json, os, subprocess, sys, tempfile, threading
 
+# 150 distinct links: more than one 100-row link-insert batch. max_pages
+# below keeps the crawl to the home page plus /two (first link), so the
+# stored/unchanged counts stay small while the link batching is exercised.
+MANY_LINKS = "".join(f"<a href='/link{i}'>link {i}</a>" for i in range(150))
+# Over-long canonical (>2048 chars) must be dropped, not lose the page.
+LONG_CANONICAL = "http://127.0.0.1/" + "c" * 3000
 PAGES = {
     "/robots.txt": ("text/plain", "User-agent: *\n"),
     "/": ("text/html",
-          "<title>DbHome</title><meta property='og:title' content='OG Db'>"
+          "<title>DbHome</title>"
+          "<meta name='description' content='zebraunicorn description'>"
+          f"<link rel='canonical' href='{LONG_CANONICAL}'>"
+          "<meta property='og:title' content='OG Db'>"
           "<script type='application/ld+json'>{\"@type\":\"Thing\"}</script>"
-          "<p>'; DROP TABLE pages; --</p><a href='/two'>two</a>"),
+          "<p>'; DROP TABLE pages; --</p><a href='/two'>two</a>" + MANY_LINKS),
     "/two": ("text/html", "<title>DbTwo</title><p>second db page</p>"),
 }
 
@@ -54,6 +65,7 @@ def main():
                 f.write("approved_domains = 127.0.0.1\n"
                         f"seeds = http://127.0.0.1:{port}/\n"
                         "per_host_delay_ms = 0\nmax_depth = 2\n"
+                        "max_pages = 2\nmax_concurrency = 1\n"
                         "allow_private_addresses = true\n"
                         "allow_nonstandard_ports = true\n"
                         "follow_sitemaps = false\nstore = mysql\n")
@@ -74,6 +86,13 @@ def main():
                                     timeout=60, env=env)
             print(result.stdout, result.stderr)
             assert "DbTwo" in result.stdout, result.stdout
+            # FULLTEXT covers description, not just title/body.
+            result = subprocess.run([binary, "--config", config,
+                                     "--query", "zebraunicorn"],
+                                    capture_output=True, text=True,
+                                    timeout=60, env=env)
+            print(result.stdout, result.stderr)
+            assert "DbHome" in result.stdout, result.stdout
     finally:
         server.shutdown()
     print("mysql test passed")

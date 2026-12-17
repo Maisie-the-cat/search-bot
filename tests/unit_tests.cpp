@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "searchbot/searchbot.h"
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 using namespace searchbot;
@@ -255,6 +256,124 @@ int main() {
     Config cfg;
     std::string error;
     CHECK(!cfg.loadFile(path, error));  // no unsigned wrap
+  }
+
+  // Crawler search-API validation: {query} is required and the key is
+  // never sent over plain http to a non-loopback host. Neither case may
+  // attempt a fetch (example.com is never contacted).
+  {
+    struct FakeStore : Store {
+      std::map<std::string, std::pair<std::string, std::string>> validators;
+      bool open(std::string&) override { return true; }
+      SaveOutcome savePage(const PageRecord&, std::string&) override {
+        return {true, false};
+      }
+      bool saveFetchOk = true;
+      bool saveFetch(const std::string&, long, const std::string&) override {
+        return saveFetchOk;
+      }
+      std::map<std::string, std::pair<std::string, std::string>>
+      loadValidators() override {
+        return validators;
+      }
+      bool search(const std::string&, std::size_t, std::vector<SearchHit>&,
+                  std::string&) override {
+        return true;
+      }
+    };
+    setenv("SEARCH_API_KEY", "test-key", 1);
+    {
+      FakeStore store;
+      Config cfg;
+      cfg.approvedDomains = {"example.com"};
+      cfg.searchQueries = {"fixture"};
+      cfg.searchApiUrl = "https://api.example.com/search";  // no {query}
+      Crawler crawler(cfg, store);
+      CrawlStats stats = crawler.run();
+      CHECK(stats.errors == 1 && stats.fetched == 0);
+    }
+    {
+      FakeStore store;
+      Config cfg;
+      cfg.approvedDomains = {"example.com"};
+      cfg.searchQueries = {"fixture"};
+      cfg.searchApiUrl = "http://api.example.com/search?q={query}";
+      Crawler crawler(cfg, store);
+      CrawlStats stats = crawler.run();
+      CHECK(stats.errors == 1 && stats.fetched == 0);
+    }
+    // Recrawl off: a URL already in the store is not refetched.
+    {
+      FakeStore store;
+      store.validators["http://127.0.0.1:9/"] = {"\"v1\"", ""};
+      Config cfg;
+      cfg.approvedDomains = {"127.0.0.1"};
+      cfg.seeds = {"http://127.0.0.1:9/"};
+      cfg.allowPrivateAddresses = true;
+      cfg.allowNonStandardPorts = true;
+      cfg.followSitemaps = false;
+      cfg.recrawl = false;
+      cfg.logLevel = "quiet";
+      Crawler crawler(cfg, store);
+      CrawlStats stats = crawler.run();
+      CHECK(stats.fetched == 0 && stats.skippedDuplicate == 1 &&
+            stats.errors == 0);
+    }
+
+    // saveFetch failures are counted as errors, not silently dropped.
+    // (Loopback port 9: robots fetch fails closed, then saveFetch fails.)
+    {
+      FakeStore store;
+      store.saveFetchOk = false;
+      Config cfg;
+      cfg.approvedDomains = {"127.0.0.1"};
+      cfg.seeds = {"http://127.0.0.1:9/private"};
+      cfg.allowPrivateAddresses = true;
+      cfg.allowNonStandardPorts = true;
+      cfg.followSitemaps = false;
+      cfg.recrawl = true;
+      cfg.timeoutSeconds = 2;
+      cfg.logLevel = "quiet";
+      Crawler crawler(cfg, store);
+      CrawlStats stats = crawler.run();
+      CHECK(stats.skippedRobots == 1);
+      CHECK(stats.errors >= 2);  // robots unavailable + saveFetch failure
+    }
+    unsetenv("SEARCH_API_KEY");
+  }
+  // Tombstone via the existing store API: an empty savePage record with
+  // the terminal status supersedes the stored page record.
+  {
+    const char* path = "/tmp/searchbot-test-tombstone.jsonl";
+    std::remove(path);
+    {
+      FileStore store(path);
+      std::string error;
+      CHECK(store.open(error));
+      PageRecord page;
+      page.url = "https://example.com/gone";
+      page.finalUrl = page.url;
+      page.title = "Old";
+      page.text = "old unique text";
+      page.contentHash = sha256Hex("old");
+      page.status = 200;
+      CHECK(store.savePage(page, error).ok);
+      PageRecord tombstone;
+      tombstone.url = page.url;
+      tombstone.finalUrl = page.url;
+      tombstone.status = 404;
+      tombstone.contentHash =
+          sha256Hex("searchbot-tombstone\nnot-found\n404");
+      CHECK(store.savePage(tombstone, error).ok);
+      CHECK(store.loadValidators().count(page.url));
+    }
+    std::ifstream in(path);
+    std::string line, lastPage;
+    while (std::getline(in, line))
+      if (line.find("\"type\":\"page\"") != std::string::npos) lastPage = line;
+    CHECK(lastPage.find("\"status\":404") != std::string::npos);
+    CHECK(lastPage.find("\"title\":\"\"") != std::string::npos);
+    CHECK(lastPage.find("old unique text") == std::string::npos);
   }
   if (failures) {
     std::fprintf(stderr, "%d test(s) failed\n", failures);

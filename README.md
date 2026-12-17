@@ -32,6 +32,10 @@ controls, and its defaults refuse to crawl anything you have not approved.
   HTTP-date form; a required wait beyond `max_retry_wait_seconds` means the
   URL is abandoned, never retried early. ETag/Last-Modified validators are
   persisted in the store, so recrawls use conditional requests across runs.
+  With `recrawl` off, known URLs are not refetched; with it on, they are
+  refetched conditionally. Pages that later return 404/410, become
+  `noindex`, or become robots-disallowed are tombstoned (empty record) so
+  they leave search results.
 - **SSRF guard.** Approved hostnames are resolved before connecting and
   every address is checked: loopback, private, link-local (including cloud
   metadata), CGNAT, documentation, multicast and reserved ranges are
@@ -86,8 +90,8 @@ HTML. Sites that require JavaScript will yield little or no text.
   (scraped content is untrusted and is never interpolated into SQL), with
   full-URL-hash uniqueness, structured-data columns, batched link inserts,
   statement caching, connect/read/write timeouts, TLS policy
-  (`db_tls = preferred|require|disabled`), one reconnect attempt, fetch-log
-  retention, and schema migrations (`sql/migrate-v1-v2.sql`). Or a
+  (`db_tls = preferred|require|disabled`; CA via `SEARCHBOT_DB_CA`/`SEARCHBOT_DB_CAPATH` env, `require` fails if TLS cannot be enforced and verified), one reconnect attempt, fetch-log
+  retention, and schema v3 with idempotent migration (`sql/migrate-v1-v2.sql` upgrades v1/v2 to v3; existing databases must run it before the new binary opens them). Or a
   JSON-lines file store: append-only, exclusive file lock, flush+fsync per
   record, unchanged pages deduplicated, fetch log included.
 - Query stored pages with `--query TEXT` (MySQL FULLTEXT, or substring
@@ -155,7 +159,7 @@ and the database test against MariaDB 10.11 and MySQL 8 services.
 ## Verified / unverified
 
 Verified in development: unit tests, fixture-site crawls, sanitizer build,
-and a live local MariaDB 10.11 run (schema v2, stored pages/links/fetches,
+and a live local MariaDB 10.11 run (schema v3, stored pages/links/fetches,
 unchanged-page skipping, FULLTEXT query, and a page containing
 `'; DROP TABLE pages; --` stored harmlessly as text via prepared
 statements).
@@ -164,7 +168,7 @@ Unverified: behaviour against real websites (deliberately untested);
 MySQL 8 locally (covered by CI service, not run in the development VM);
 the HTML scanner is not a full HTML5 tree builder, so severely malformed
 nesting is handled best-effort; language detection is a stopword heuristic;
-search-API response shapes beyond the three documented ones; very large
+search-API response shapes beyond the three documented ones (the adapter now parses real JSON and requires https for the key, except loopback fixtures); very large
 crawls (the frontier is in-memory and bounded by config); JavaScript
 rendering, which does not exist.
 

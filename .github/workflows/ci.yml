@@ -24,7 +24,7 @@ jobs:
       - name: Configure and build
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DSEARCHBOT_WARNINGS_AS_ERRORS=ON
+            -DSEARCHBOT_WARNINGS_AS_ERRORS=ON -DSEARCHBOT_REQUIRE_CURL=ON -DSEARCHBOT_REQUIRE_MYSQL=ON -DSEARCHBOT_REQUIRE_ZLIB=ON
           cmake --build build -j
       - name: Unit tests
         run: ./build/searchbot_tests
@@ -37,6 +37,15 @@ jobs:
           cmake --build build-asan -j
           ./build-asan/searchbot_tests
           python3 tests/fixture_test.py ./build-asan/search-bot
+      - name: ThreadSanitizer build and tests
+        if: matrix.compiler == 'clang++'
+        run: |
+          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-sanitize-recover=all" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+          cmake --build build-tsan -j
+          ./build-tsan/searchbot_tests
+          python3 tests/fixture_test.py ./build-tsan/search-bot
   static-analysis:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -51,7 +60,9 @@ jobs:
         run: |
           cppcheck --enable=warning,performance,portability \
             --suppress=missingIncludeSystem --error-exitcode=1 \
-            -I include src tests/unit_tests.cpp
+            -DSEARCHBOT_HAVE_CURL -DSEARCHBOT_HAVE_MARIADB -DSEARCHBOT_HAVE_ZLIB \
+            -I include -I /usr/include/mariadb -I /usr/include/mysql \
+            src tests/unit_tests.cpp
       - name: clang-tidy
         run: |
           cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -99,9 +110,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libcurl4-openssl-dev libmariadb-dev zlib1g-dev \
             default-mysql-client
-      - name: Build
+      - name: Build (ASan/UBSan, so the MySQL store is exercised under ASan)
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
+            -DSEARCHBOT_REQUIRE_CURL=ON -DSEARCHBOT_REQUIRE_MYSQL=ON \
+            -DSEARCHBOT_REQUIRE_ZLIB=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
           cmake --build build -j
       - name: Apply schema and create user
         run: |
@@ -116,4 +130,11 @@ jobs:
           SEARCHBOT_TEST_DB_USER: searchbot
           SEARCHBOT_TEST_DB_PASSWORD: ""
           SEARCHBOT_TEST_DB_NAME: searchbot
-        run: python3 tests/mysql_test.py ./build/search-bot
+        run: |
+          python3 tests/mysql_test.py ./build/search-bot
+          # Migration must be idempotent/resumable: run it twice on the
+          # already-v2 database; both runs must succeed and keep data.
+          mysql -h 127.0.0.1 -u root searchbot < sql/migrate-v1-v2.sql
+          mysql -h 127.0.0.1 -u root searchbot < sql/migrate-v1-v2.sql
+          mysql -h 127.0.0.1 -u root -N -e \
+            "SELECT COUNT(*) FROM searchbot.pages" | grep -qv '^0$' 

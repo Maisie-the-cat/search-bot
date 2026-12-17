@@ -1,14 +1,9 @@
--- search-bot MySQL/MariaDB schema v2 (utf8mb4).
+-- search-bot MySQL/MariaDB schema v3 (utf8mb4).
 -- Apply once:  mysql -u root -p < sql/schema.sql
--- Existing v1 installs: use sql/migrate-v1-v2.sql instead.
+-- Existing v1/v2 installs: use sql/migrate-v1-v2.sql instead (it upgrades
+-- to v3 despite its historical name).
 CREATE DATABASE IF NOT EXISTS searchbot CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE searchbot;
-
-CREATE TABLE IF NOT EXISTS schema_migrations (
-  version INT NOT NULL PRIMARY KEY,
-  applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-) ENGINE=InnoDB;
-INSERT IGNORE INTO schema_migrations (version) VALUES (2);
 
 CREATE TABLE IF NOT EXISTS pages (
   id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -36,7 +31,8 @@ CREATE TABLE IF NOT EXISTS pages (
   KEY idx_pages_hash (content_hash),
   KEY idx_pages_simhash (simhash),
   KEY idx_pages_language (language),
-  FULLTEXT KEY ft_pages_text (title, extracted_text)
+  KEY idx_pages_last_seen (last_seen_at),
+  FULLTEXT KEY ft_pages_text (title, description, extracted_text)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS links (
@@ -46,7 +42,7 @@ CREATE TABLE IF NOT EXISTS links (
   href_hash   CHAR(64) NOT NULL DEFAULT '',
   anchor_text TEXT,
   PRIMARY KEY (id),
-  KEY idx_links_page (page_id),
+  UNIQUE KEY uq_links_page_href (page_id, href_hash),
   KEY idx_links_href_hash (href_hash),
   CONSTRAINT fk_links_page FOREIGN KEY (page_id) REFERENCES pages(id)
     ON DELETE CASCADE
@@ -63,6 +59,15 @@ CREATE TABLE IF NOT EXISTS fetches (
   KEY idx_fetches_url_hash (url_hash),
   KEY idx_fetches_time (fetched_at)
 ) ENGINE=InnoDB;
+
+-- Record the schema version last, after every table exists, so an
+-- interrupted run never claims a version it did not finish applying.
+-- The application refuses to open a database whose version is not v3.
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INT NOT NULL PRIMARY KEY,
+  applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+INSERT IGNORE INTO schema_migrations (version) VALUES (3);
 
 -- Least-privilege application user (set a real password before use):
 -- CREATE USER 'searchbot'@'localhost' IDENTIFIED BY 'change-me';
