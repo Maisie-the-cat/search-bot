@@ -1,0 +1,41 @@
+cmake_minimum_required(VERSION 3.20)
+project(search-bot CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+add_compile_options(-Wall -Wextra -Wpedantic)
+
+add_library(searchbot_core
+  src/url.cpp src/robots.cpp src/extract.cpp src/config.cpp
+  src/fetcher.cpp src/store.cpp src/crawler.cpp)
+target_include_directories(searchbot_core PUBLIC include)
+
+find_package(CURL)
+if(CURL_FOUND)
+  target_compile_definitions(searchbot_core PUBLIC SEARCHBOT_HAVE_CURL)
+  target_link_libraries(searchbot_core PUBLIC CURL::libcurl)
+  message(STATUS "libcurl found: fetching enabled")
+else()
+  message(WARNING "libcurl not found: fetcher will report an error at runtime")
+endif()
+
+find_path(MARIADB_INCLUDE_DIR mysql.h PATH_SUFFIXES mariadb mysql)
+find_library(MARIADB_LIBRARY NAMES mariadb mysqlclient)
+if(MARIADB_INCLUDE_DIR AND MARIADB_LIBRARY)
+  target_compile_definitions(searchbot_core PUBLIC SEARCHBOT_HAVE_MARIADB)
+  target_include_directories(searchbot_core PUBLIC ${MARIADB_INCLUDE_DIR})
+  target_link_libraries(searchbot_core PUBLIC ${MARIADB_LIBRARY})
+  message(STATUS "MariaDB Connector/C found: MySQL store enabled")
+else()
+  message(WARNING "MariaDB Connector/C not found: MySQL store disabled (file store still works)")
+endif()
+
+add_executable(search-bot src/main.cpp)
+target_link_libraries(search-bot PRIVATE searchbot_core)
+
+enable_testing()
+add_executable(searchbot_tests tests/unit_tests.cpp)
+target_link_libraries(searchbot_tests PRIVATE searchbot_core)
+add_test(NAME unit COMMAND searchbot_tests)
