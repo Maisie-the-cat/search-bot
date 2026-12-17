@@ -59,9 +59,15 @@ jobs:
           # are noise for this codebase's internal helpers/log lines;
           # no-int-to-ptr fires on iconv's (iconv_t)-1 sentinel;
           # not-null-terminated-result on the zero-initialised SHA tail.
+          clang-tidy --version
+          set +e
           clang-tidy -p build src/*.cpp \
             --checks='bugprone-*,-bugprone-easily-swappable-parameters,-bugprone-not-null-terminated-result,performance-*,-performance-inefficient-string-concatenation,-performance-no-int-to-ptr,portability-*' \
-            --warnings-as-errors='*'
+            --warnings-as-errors='*' > clang-tidy.log 2>&1
+          rc=$?
+          grep -E 'warning:|error:' clang-tidy.log | head -50 | \
+            while IFS= read -r line; do echo "::error::$line"; done
+          exit $rc
   database:
     runs-on: ubuntu-latest
     timeout-minutes: 20
