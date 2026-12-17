@@ -69,8 +69,11 @@ def main():
                         "allow_private_addresses = true\n"
                         "allow_nonstandard_ports = true\n"
                         "follow_sitemaps = false\nstore = mysql\n")
-            for run_no in (1, 2):  # second run: unchanged pages skipped
-                result = subprocess.run([binary, "--config", config, "--report-json"],
+            for run_no in (1, 2):  # second run recrawls: unchanged pages skipped
+                cmd = [binary, "--config", config, "--report-json"]
+                if run_no == 2:
+                    cmd.append("--recrawl")
+                result = subprocess.run(cmd,
                                         capture_output=True, text=True,
                                         timeout=120, env=env)
                 print(result.stdout, result.stderr)

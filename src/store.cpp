@@ -1178,10 +1178,10 @@ std::map<std::string, std::pair<std::string, std::string>> MysqlStore::loadValid
           for (const auto& row : rows) {
             auto val = std::pair<std::string, std::string>{
                 row[2].value_or(""), row[3].value_or("")};
-            if (row[0].has_value() && !row[0].value().empty())
-              out[row[0].value()] = val;
-            if (row[1].has_value() && !row[1].value().empty())
-              out.emplace(row[1].value(), val);
+            if (const auto& u = row[0]; u.has_value() && !u->empty())
+              out[*u] = val;
+            if (const auto& f = row[1]; f.has_value() && !f->empty())
+              out.emplace(*f, val);
           }
           touchLastUse(this);
           return out;
@@ -1228,8 +1228,9 @@ bool MysqlStore::search(const std::string& query, std::size_t limit,
         std::vector<std::vector<std::optional<std::string>>> rows;
         if (fetchAllRows(raw, 3, rows, error, errNo)) {
           for (const auto& row : rows) {
-            if (!row[0].has_value()) continue;
-            hits.push_back({sanitiseForTerminal(row[0].value()),
+            const auto& url = row[0];
+            if (!url.has_value()) continue;
+            hits.push_back({sanitiseForTerminal(*url),
                             sanitiseForTerminal(row[1].value_or(""))});
           }
           touchLastUse(this);
