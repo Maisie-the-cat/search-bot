@@ -472,8 +472,7 @@ bool styleHides(const Tag& tag) {
   for (std::size_t i = 0; i < style.size();) {
     auto semi = style.find(';', i);
     if (semi == std::string::npos) semi = style.size();
-    // cppcheck-suppress stlcstrConstructor -- (data,len) view, not c_str()
-    std::string_view decl(style.data() + i, semi - i);
+    std::string_view decl = std::string_view(style).substr(i, semi - i);
     auto colon = decl.find(':');
     if (colon != std::string_view::npos) {
       std::string_view prop = trimView(decl.substr(0, colon));
@@ -927,8 +926,7 @@ void applyRobotsDirectives(const std::string& content, Extracted& ex) {
            !std::isspace(static_cast<unsigned char>(low[i])))
       ++i;
     if (i == start) continue;
-    // cppcheck-suppress stlcstrConstructor -- (data,len) view, not c_str()
-    std::string_view token(low.data() + start, i - start);
+    std::string_view token = std::string_view(low).substr(start, i - start);
     auto colon = token.find(':');
     std::string_view name =
         colon == std::string_view::npos ? token : token.substr(0, colon);
