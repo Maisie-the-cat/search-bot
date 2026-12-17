@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "searchbot/searchbot.h"
 #include <cstdio>
+#include <fstream>
 #include <string>
 using namespace searchbot;
 static int failures = 0;
@@ -24,13 +25,56 @@ int main() {
   CHECK(resolveUrl(*base, "/abs")->str() == "https://example.com/abs");
   CHECK(resolveUrl(*base, "//cdn.example.com/x")->str() == "https://cdn.example.com/x");
   CHECK(!resolveUrl(*base, "mailto:a@example.com"));
+  CHECK(!resolveUrl(*base, "javascript:alert(1)"));
+  CHECK(!resolveUrl(*base, "data:text/html,hi"));
   CHECK(!resolveUrl(*base, "#section"));
-  // Domain approval: default deny, subdomains only when enabled
+  // Query with no path, trailing dot, percent normalisation, %2e dot segment
+  CHECK(parseUrl("https://example.com?x=1")->str() == "https://example.com/?x=1");
+  CHECK(parseUrl("https://example.com./a")->host == "example.com");
+  CHECK(parseUrl("https://example.com/%7euser/%2e%2e/b")->str() ==
+        "https://example.com/b");
+  CHECK(parseUrl("https://example.com/a//b")->path == "/a//b");  // preserved
+  CHECK(!parseUrl("https://example.com:80abc/"));
+  CHECK(!parseUrl("https://example.com:0/"));
+  CHECK(!parseUrl("https://exa mple.com/"));
+  CHECK(!parseUrl("https://-bad.com/"));
+  CHECK(!parseUrl("https://example..com/"));
+  CHECK(!parseUrl("https://example.com/%zz"));
+  CHECK(!parseUrl("https://example.com\\@evil.com/"));
+  // IPv6 literals
+  auto v6 = parseUrl("http://[2001:db8::1]:8080/x");
+  CHECK(v6 && v6->host == "2001:db8::1" && v6->port == 8080);
+  CHECK(v6 && v6->origin() == "http://[2001:db8::1]:8080");
+  CHECK(parseUrl("http://[::1]/")->host == "::1");
+  CHECK(!parseUrl("http://::1/"));  // bare IPv6 rejected
+  // Domain approval + normalisation
   CHECK(!hostApproved("example.com", {}, true));
   CHECK(hostApproved("example.com", {"example.com"}, false));
   CHECK(!hostApproved("www.example.com", {"example.com"}, false));
   CHECK(hostApproved("www.example.com", {"example.com"}, true));
   CHECK(!hostApproved("badexample.com", {"example.com"}, true));
+  CHECK(normaliseDomain("HTTPS://Example.COM./some/path") == "example.com");
+  CHECK(normaliseDomain("Example.COM:8443") == "example.com");
+  CHECK(normaliseDomain("not a domain") == "");
+  // SSRF address classification
+  CHECK(isPrivateOrReservedIp("127.0.0.1"));
+  CHECK(isPrivateOrReservedIp("10.1.2.3"));
+  CHECK(isPrivateOrReservedIp("172.16.0.1"));
+  CHECK(!isPrivateOrReservedIp("172.32.0.1"));
+  CHECK(isPrivateOrReservedIp("192.168.1.1"));
+  CHECK(isPrivateOrReservedIp("169.254.169.254"));
+  CHECK(isPrivateOrReservedIp("100.64.0.1"));
+  CHECK(isPrivateOrReservedIp("0.0.0.0"));
+  CHECK(isPrivateOrReservedIp("224.0.0.1"));
+  CHECK(!isPrivateOrReservedIp("8.8.8.8"));
+  CHECK(!isPrivateOrReservedIp("93.184.216.34"));
+  CHECK(isPrivateOrReservedIp("::1"));
+  CHECK(isPrivateOrReservedIp("fe80::1"));
+  CHECK(isPrivateOrReservedIp("fd00::1"));
+  CHECK(isPrivateOrReservedIp("::ffff:127.0.0.1"));
+  CHECK(isPrivateOrReservedIp("::ffff:7f00:1"));
+  CHECK(!isPrivateOrReservedIp("2606:4700:4700::1111"));
+  CHECK(isPrivateOrReservedIp("not-an-ip"));  // fail closed
   // Robots: longest match, Allow tie-break, wildcards, $, crawl-delay, sitemap
   Robots r = Robots::parse(
       "User-agent: *\nDisallow: /private/\nAllow: /private/public\n"
@@ -46,15 +90,33 @@ int main() {
   CHECK(r.allowed("search-bot", "/private/secret"));  // specific group replaces *
   CHECK(r.crawlDelay("otherbot") == std::optional<double>(5));
   CHECK(r.sitemaps.size() == 1);
+  // Repeated groups for the same agent merge.
+  Robots merged = Robots::parse(
+      "User-agent: search-bot\nDisallow: /a/\n"
+      "User-agent: other\nDisallow: /b/\n"
+      "User-agent: search-bot\nDisallow: /c/\nCrawl-delay: 3\n");
+  CHECK(!merged.allowed("search-bot", "/a/x"));
+  CHECK(!merged.allowed("search-bot", "/c/x"));
+  CHECK(merged.allowed("search-bot", "/b/x"));
+  CHECK(merged.crawlDelay("search-bot") == std::optional<double>(3));
+  // Percent-encoded equivalence.
+  Robots pct = Robots::parse("User-agent: *\nDisallow: /caf%C3%A9/\n");
+  CHECK(!pct.allowed("x", "/caf%c3%a9/menu"));
+  Robots disallowAll;
+  disallowAll.fetched = true;
+  disallowAll.disallowAll = true;
+  CHECK(!disallowAll.allowed("search-bot", "/anything"));
   Robots unfetched;
   CHECK(!unfetched.allowed("search-bot", "/anything"));  // fail closed
   Robots allowAll;
   allowAll.fetched = true;
   allowAll.allowAll = true;
   CHECK(allowAll.allowed("search-bot", "/anything"));
+  CHECK(robotsPatternMatch("/a/*/c", "/a/b/b/c"));
+  CHECK(!robotsPatternMatch("/a/*/c$", "/a/b/c/d"));
   // Extraction
   Extracted ex = extractHtml(
-      "<html><head><title> Fish &amp; Chips </title>"
+      "<html lang=\"en-GB\"><head><title> Fish &amp; Chips </title>"
       "<meta name=\"description\" content=\"Tasty\">"
       "<meta property=\"og:title\" content=\"OG Fish\">"
       "<script type=\"application/ld+json\">{\"@type\":\"Thing\"}</script>"
@@ -71,13 +133,129 @@ int main() {
   CHECK(ex.text.find("secret") == std::string::npos);
   CHECK(ex.links.size() == 2 && ex.links[0].href == "/menu" &&
         ex.links[0].anchor == "Our menu");
-  // SHA-256 known answer
+  CHECK(ex.language == "en");
+  // Attribute parsing: data-href is not href, quoted '>', tab-separated attrs.
+  Extracted attrs = extractHtml(
+      "<a\tdata-href=\"/wrong\" href=\"/right\">x</a>"
+      "<a\nhref='/single'>y</a>"
+      "<p title=\"a > b\">visible</p>"
+      "<!-- <a href=\"/commented\">c</a> -->"
+      "<pre>preformatted</pre><header>site header</header>");
+  CHECK(attrs.links.size() == 2 && attrs.links[0].href == "/right" &&
+        attrs.links[1].href == "/single");
+  CHECK(attrs.text.find("visible") != std::string::npos);
+  CHECK(attrs.text.find("preformatted") != std::string::npos);
+  CHECK(attrs.text.find("site header") == std::string::npos);  // boilerplate
+  // base, canonical, meta robots, hidden, alt text
+  Extracted meta = extractHtml(
+      "<head><base href=\"https://example.com/sub/\">"
+      "<link rel=\"canonical\" href=\"/canonical-page\">"
+      "<meta name=\"robots\" content=\"noindex, nofollow\"></head>"
+      "<body><p>shown</p><p hidden>hidden text</p>"
+      "<p style=\"display: none\">invisible</p>"
+      "<img src=\"x.png\" alt=\"a cat\"></body>");
+  CHECK(meta.baseHref == "https://example.com/sub/");
+  CHECK(meta.canonical == "/canonical-page");
+  CHECK(meta.noindex && meta.nofollow);
+  CHECK(meta.text.find("hidden text") == std::string::npos);
+  CHECK(meta.text.find("invisible") == std::string::npos);
+  CHECK(meta.text.find("a cat") != std::string::npos);
+  // Entities: full Unicode range, surrogates replaced.
+  CHECK(decodeEntities("&#x1F600;") == "\xF0\x9F\x98\x80");
+  CHECK(decodeEntities("&#128512;") == "\xF0\x9F\x98\x80");
+  CHECK(decodeEntities("&#xD800;") == "\xEF\xBF\xBD");
+  CHECK(decodeEntities("&unknown;") == "&unknown;");
+  // Charset conversion: windows-1252 smart quotes, meta charset, UTF-16 BOM.
+  std::string latin = "<title>caf\xE9</title><p>\x93quote\x94</p>";
+  Extracted lat = extractHtml(latin, "windows-1252");
+  CHECK(lat.title == "caf\xC3\xA9");
+  CHECK(lat.text.find("\xE2\x80\x9C") != std::string::npos);
+  std::string metaCharset = "<meta charset=\"iso-8859-1\"><title>caf\xE9</title>";
+  CHECK(extractHtml(metaCharset).title == "caf\xC3\xA9");
+  std::string utf16 = "\xFF\xFE";
+  for (char c : std::string("<title>Hi")) { utf16 += c; utf16 += '\0'; }
+  CHECK(decodeToUtf8(utf16, "").find("Hi") != std::string::npos);
+  // Invalid UTF-8 is sanitised, JSON escaping stays valid.
+  CHECK(sanitiseUtf8("a\xFF""b") == "a\xEF\xBF\xBD""b");
+  CHECK(jsonEscape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd");
+  CHECK(jsonEscape("\xFF") == "\xEF\xBF\xBD");
+  // SHA-256 known answers (incl. multi-block tail path)
   CHECK(sha256Hex("abc") ==
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   CHECK(sha256Hex("") ==
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-  // JSON escaping of untrusted scraped text
-  CHECK(jsonEscape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd");
+  CHECK(sha256Hex(std::string(100000, 'a')) ==
+        "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee");
+  // SimHash near-duplicates differ in few bits.
+  std::string docA = "the quick brown fox jumps over the lazy dog near the river bank";
+  std::string docB = "the quick brown fox jumps over the lazy dog near the river side";
+  std::uint64_t diff = simhash64(docA) ^ simhash64(docB);
+  CHECK(__builtin_popcountll(diff) <= 16);
+  CHECK(simhash64(docA) == simhash64(docA));
+  // Language detection
+  CHECK(detectLanguage(
+            "the quick brown fox and the lazy dog are in the garden with "
+            "the cat and the bird for the whole of the day") == "en");
+  CHECK(detectLanguage("short") == "");
+  // Strict numeric / boolean parsing
+  long n = 0;
+  CHECK(parseLongStrict("42", 0, 100, n) && n == 42);
+  CHECK(!parseLongStrict("10abc", 0, 100, n));
+  CHECK(!parseLongStrict("-1", 0, 100, n));
+  CHECK(!parseLongStrict("", 0, 100, n));
+  CHECK(!parseLongStrict("999999999999999999", 0, 100, n));
+  bool b = false;
+  CHECK(parseBoolStrict("true", b) && b);
+  CHECK(parseBoolStrict("NO", b) && !b);
+  CHECK(!parseBoolStrict("maybe", b));
+  // Retry-After: delta-seconds and HTTP-date.
+  CHECK(parseRetryAfter("120") == 120);
+  CHECK(parseRetryAfter("nonsense") == -1);
+  long dateWait = parseRetryAfter("Wed, 01 Jan 2031 00:00:00 GMT");
+  CHECK(dateWait > 0);
+  // Config: strict values, duplicate scalars, comments inside URLs.
+  {
+    const char* path = "/tmp/searchbot-test-config.txt";
+    {
+      std::ofstream f(path);
+      f << "# comment\napproved_domains = Example.COM, example.org\n"
+        << "seeds = https://example.com/a?x=1,2#frag\n"
+        << "max_pages = 10 # inline comment\nallow_subdomains = yes\n";
+    }
+    Config cfg;
+    std::string error;
+    CHECK(cfg.loadFile(path, error));
+    CHECK(cfg.approvedDomains.count("example.com"));
+    CHECK(cfg.seeds.size() == 1 && cfg.seeds[0] == "https://example.com/a?x=1,2#frag");
+    CHECK(cfg.maxPages == 10 && cfg.allowSubdomains);
+  }
+  {
+    const char* path = "/tmp/searchbot-test-config2.txt";
+    std::ofstream f(path);
+    f << "max_pages = 10\nmax_pages = 20\n";
+    f.close();
+    Config cfg;
+    std::string error;
+    CHECK(!cfg.loadFile(path, error));  // duplicate scalar
+  }
+  {
+    const char* path = "/tmp/searchbot-test-config3.txt";
+    std::ofstream f(path);
+    f << "timeout_seconds = 0\n";
+    f.close();
+    Config cfg;
+    std::string error;
+    CHECK(!cfg.loadFile(path, error));  // zero timeout rejected
+  }
+  {
+    const char* path = "/tmp/searchbot-test-config4.txt";
+    std::ofstream f(path);
+    f << "max_pages = -5\n";
+    f.close();
+    Config cfg;
+    std::string error;
+    CHECK(!cfg.loadFile(path, error));  // no unsigned wrap
+  }
   if (failures) {
     std::fprintf(stderr, "%d test(s) failed\n", failures);
     return 1;

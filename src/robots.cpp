@@ -2,7 +2,6 @@
 #include "searchbot/searchbot.h"
 #include <algorithm>
 #include <cctype>
-#include <functional>
 
 namespace searchbot {
 static std::string trim(const std::string& s) {
@@ -16,30 +15,42 @@ static std::string lower(std::string s) {
                  [](unsigned char c) { return std::tolower(c); });
   return s;
 }
-// RFC 9309 pattern: '*' matches any sequence, trailing '$' anchors the end.
-bool robotsPatternMatch(const std::string& pattern, const std::string& path) {
+// RFC 9309 pattern: '*' matches any sequence, trailing '$' anchors the end;
+// unanchored patterns match a prefix. Iterative greedy matcher with star
+// backtracking: no recursion, no memo table, bounded memory regardless of
+// pattern/path length.
+bool robotsPatternMatch(const std::string& patternIn, const std::string& pathIn) {
+  std::string pattern = normalisePercent(patternIn);
+  std::string path = normalisePercent(pathIn);
   bool anchor = !pattern.empty() && pattern.back() == '$';
   std::string pat = anchor ? pattern.substr(0, pattern.size() - 1) : pattern;
-  // Unanchored patterns match a prefix of the path; '*' matches any sequence.
-  std::vector<std::vector<char>> memo(pat.size() + 1,
-                                      std::vector<char>(path.size() + 1, -1));
-  std::function<char(std::size_t, std::size_t)> go = [&](std::size_t p, std::size_t s) -> char {
-    char& m = memo[p][s];
-    if (m != -1) return m;
-    if (p == pat.size()) return m = (!anchor || s == path.size());
-    if (pat[p] == '*') {
-      for (std::size_t k = s; k <= path.size(); ++k)
-        if (go(p + 1, k)) return m = 1;
-      return m = 0;
+  std::size_t p = 0, s = 0;
+  std::size_t starP = std::string::npos, starS = 0;
+  while (s < path.size()) {
+    if (p == pat.size()) return !anchor;  // unanchored prefix matched
+    if (p < pat.size() && pat[p] == '*') {
+      starP = p++;
+      starS = s;
+    } else if (p < pat.size() && pat[p] == path[s]) {
+      ++p;
+      ++s;
+    } else if (starP != std::string::npos) {
+      p = starP + 1;
+      s = ++starS;
+    } else {
+      return false;
     }
-    if (s < path.size() && pat[p] == path[s]) return m = go(p + 1, s + 1);
-    return m = 0;
-  };
-  return go(0, 0);
+  }
+  while (p < pat.size() && pat[p] == '*') ++p;
+  if (p != pat.size()) return false;
+  return anchor ? s == path.size() : true;
 }
-Robots Robots::parse(const std::string& text) {
+Robots Robots::parse(const std::string& textIn) {
   Robots r;
   r.fetched = true;
+  // RFC 9309: crawlers must parse at least the first 500 KiB; parse that
+  // prefix rather than discarding an oversized file wholesale.
+  std::string text = textIn.substr(0, 500u << 10);
   Group* cur = nullptr;
   bool curHasRules = false;
   std::size_t i = 0;
@@ -51,63 +62,84 @@ Robots Robots::parse(const std::string& text) {
     auto hash = line.find('#');
     if (hash != std::string::npos) line = line.substr(0, hash);
     line = trim(line);
-    if (line.empty()) continue;
-    auto colon = line.find(':');
-    if (colon == std::string::npos) continue;
-    std::string field = lower(trim(line.substr(0, colon)));
-    std::string value = trim(line.substr(colon + 1));
-    if (field == "user-agent") {
-      if (!cur || curHasRules) {
-        r.groups.push_back(Group{});
-        cur = &r.groups.back();
-        curHasRules = false;
+    if (!line.empty()) {
+      auto colon = line.find(':');
+      if (colon != std::string::npos) {
+        std::string field = lower(trim(line.substr(0, colon)));
+        std::string value = trim(line.substr(colon + 1));
+        if (field == "user-agent") {
+          if (!cur || curHasRules) {
+            r.groups.push_back(Group{});
+            cur = &r.groups.back();
+            curHasRules = false;
+          }
+          cur->agents.push_back(lower(value));
+        } else if (field == "sitemap") {
+          if (r.sitemaps.size() < 50 &&
+              std::find(r.sitemaps.begin(), r.sitemaps.end(), value) == r.sitemaps.end())
+            r.sitemaps.push_back(value);
+        } else if (cur && (field == "allow" || field == "disallow")) {
+          curHasRules = true;
+          if (!value.empty() && value.size() <= 2048 && cur->rules.size() < 10000)
+            cur->rules.push_back({field == "allow", normalisePercent(value)});
+        } else if (cur && field == "crawl-delay") {
+          curHasRules = true;
+          long v = 0;
+          // Accept integer or decimal seconds, range-checked.
+          try {
+            std::size_t used = 0;
+            double d = std::stod(value, &used);
+            if (used == value.size() && d >= 0 && d <= 3600) cur->crawlDelaySeconds = d;
+          } catch (...) {}
+          (void)v;
+        }
       }
-      cur->agents.push_back(lower(value));
-    } else if (field == "sitemap") {
-      r.sitemaps.push_back(value);
-    } else if (cur && (field == "allow" || field == "disallow")) {
-      curHasRules = true;
-      if (!value.empty()) cur->rules.push_back({field == "allow", value});
-    } else if (cur && field == "crawl-delay") {
-      curHasRules = true;
-      try { cur->crawlDelaySeconds = std::stod(value); } catch (...) {}
     }
     if (j == text.size()) break;
   }
   return r;
 }
-static const Robots::Group* bestGroup(const Robots& r, const std::string& token) {
-  std::string t;
-  for (char c : token) t += std::tolower((unsigned char)c);
-  const Robots::Group* star = nullptr;
-  for (const auto& g : r.groups)
+// All groups naming our token apply together (repeated groups merge); the
+// '*' groups apply only when no specific group exists.
+static std::vector<const Robots::Group*> applicableGroups(const Robots& r,
+                                                          const std::string& token) {
+  std::string t = lower(token);
+  std::vector<const Robots::Group*> specific, star;
+  for (const auto& g : r.groups) {
+    bool isSpecific = false, isStar = false;
     for (const auto& a : g.agents) {
-      if (a == t) return &g;
-      if (a == "*") star = &g;
+      if (a == t) isSpecific = true;
+      if (a == "*") isStar = true;
     }
-  return star;
+    if (isSpecific) specific.push_back(&g);
+    else if (isStar) star.push_back(&g);
+  }
+  return specific.empty() ? star : specific;
 }
 bool Robots::allowed(const std::string& token, const std::string& pathAndQuery) const {
+  if (disallowAll) return false;
   if (allowAll) return true;
   if (!fetched) return false;  // fail closed when robots.txt could not be read
-  const Group* g = bestGroup(*this, token);
-  if (!g) return true;
   // Longest matching pattern wins; Allow wins ties (RFC 9309).
   std::size_t bestLen = 0;
   bool result = true, matched = false;
-  for (const auto& rule : g->rules) {
-    if (!robotsPatternMatch(rule.pattern, pathAndQuery)) continue;
-    if (!matched || rule.pattern.size() > bestLen ||
-        (rule.pattern.size() == bestLen && rule.allow)) {
-      matched = true;
-      bestLen = rule.pattern.size();
-      result = rule.allow;
+  for (const Group* g : applicableGroups(*this, token))
+    for (const auto& rule : g->rules) {
+      if (!robotsPatternMatch(rule.pattern, pathAndQuery)) continue;
+      if (!matched || rule.pattern.size() > bestLen ||
+          (rule.pattern.size() == bestLen && rule.allow)) {
+        matched = true;
+        bestLen = rule.pattern.size();
+        result = rule.allow;
+      }
     }
-  }
   return result;
 }
 std::optional<double> Robots::crawlDelay(const std::string& token) const {
-  const Group* g = bestGroup(*this, token);
-  return g ? g->crawlDelaySeconds : std::nullopt;
+  std::optional<double> best;
+  for (const Group* g : applicableGroups(*this, token))
+    if (g->crawlDelaySeconds)
+      best = best ? std::max(*best, *g->crawlDelaySeconds) : g->crawlDelaySeconds;
+  return best;
 }
 }  // namespace searchbot

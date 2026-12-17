@@ -1,4 +1,4 @@
 build/
 build-asan/
 *.jsonl
-search-bot.conf
+/search-bot.conf
